@@ -15,10 +15,17 @@ export function usePassQr(refreshMs = 20000) {
     if (busy.current) return;
     busy.current = true;
     try {
-      const { credential } = await api.getPass();
+      const pass = await api.getPass();
       const ts = Date.now();
-      const signature = await signPayload(`${credential}.${ts}`);
-      setQr(JSON.stringify({ c: credential, t: ts, s: signature }));
+      if (pass.passId) {
+        // Real pass, see docs/pass-format.md
+        const t = Math.floor(ts / 1000);
+        const d = await signPayload(`${pass.passId}.${t}`);
+        setQr(JSON.stringify({ v: 1, c: pass.credential, s: pass.signature, t, d }));
+      } else {
+        const signature = await signPayload(`${pass.credential}.${ts}`);
+        setQr(JSON.stringify({ c: pass.credential, t: ts, s: signature }));
+      }
       setError('');
       nextAt.current = ts + refreshMs;
     } catch (e) {

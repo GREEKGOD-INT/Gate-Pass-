@@ -73,20 +73,51 @@ const mock = {
   },
 };
 
+/* ---------------- backend <-> screen formats ---------------- */
+const pad = (n) => String(n).padStart(2, '0');
+const hhmm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const toUnix = (date, time) => Math.floor(new Date(`${date}T${time}`).getTime() / 1000);
+
+function fromServer(r) {
+  const start = new Date(r.validFrom * 1000);
+  return {
+    id: r.requestId,
+    reason: r.reason,
+    status: String(r.status).toLowerCase(),
+    date: `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())}`,
+    from: hhmm(start),
+    to: hhmm(new Date(r.validTo * 1000)),
+    student: { name: r.studentName, roll: r.studentEmail },
+  };
+}
+const list = () => http('/requests').then((r) => ({ requests: r.items.map(fromServer) }));
+
+async function realPass() {
+  const { passes } = await http('/passes/mine');
+  const now = Date.now() / 1000;
+  const usable = passes.filter((p) => !p.used);
+  const pass = usable.find((p) => p.validFrom <= now && now <= p.validTo) || usable[0];
+  if (!pass) throw new Error('No approved pass yet');
+  return pass;
+}
+
 /* ---------------- public API ---------------- */
 export const api = {
   registerDevice: (publicKey) =>
-    USE_MOCK ? mock.registerDevice(publicKey) : http('/device', { method: 'POST', body: { publicKey } }),
+    USE_MOCK ? mock.registerDevice(publicKey) : http('/device', { method: 'POST', body: { publicKey } }).then(() => ({ ok: true })),
   // warden: pending requests
-  listRequests: () => (USE_MOCK ? mock.listRequests() : http('/requests')),
+  listRequests: () => (USE_MOCK ? mock.listRequests() : list()),
   // student: own requests
-  myRequests: () => (USE_MOCK ? mock.myRequests() : http('/requests/mine')),
+  myRequests: () => (USE_MOCK ? mock.myRequests() : list()),
   createRequest: (body) =>
-    USE_MOCK ? mock.createRequest(body) : http('/requests', { method: 'POST', body }),
+    USE_MOCK ? mock.createRequest(body) : http('/requests', {
+      method: 'POST',
+      body: { reason: body.reason, validFrom: toUnix(body.date, body.from), validTo: toUnix(body.date, body.to) },
+    }),
   decide: (id, decision) =>
-    USE_MOCK ? mock.decide(id, decision) : http(`/requests/${id}/decision`, { method: 'POST', body: { decision } }),
+    USE_MOCK ? mock.decide(id, decision) : http(`/requests/${id}/decision`, { method: 'POST', body: { decision: decision === 'approved' ? 'approve' : 'reject' } }),
   // KMS-signed credential for the student's approved pass
-  getPass: () => (USE_MOCK ? mock.getPass() : http('/pass')),
+  getPass: () => (USE_MOCK ? mock.getPass() : realPass()),
   // result: 'ok' | 'already_used' | 'invalid' | 'expired'
   checkin: ({ payload, scannerId }) =>
     USE_MOCK ? mock.checkin({ payload, scannerId }) : http('/checkin', { method: 'POST', body: { payload, scannerId } }),
