@@ -1,68 +1,64 @@
 import { useEffect, useState } from 'react';
+import { getSession, USE_MOCK } from '../auth';
 import { tx } from './db';
-import { verifyPass } from '../lib/verify_pass'; // Person A
+import { verifyOffline } from './verify';
 
-const TTL = 20;      // seconds
+const BASE = import.meta.env.VITE_API_BASE_URL || '';
 const BATCH = 25;
-let cfg = { apiUrl: '', getToken: async () => '' };
 let flushing = false, delay = 2000, timer;
 const bus = new EventTarget();
 const changed = () => bus.dispatchEvent(new Event('change'));
+const getKey = () => tx(['kv'], 'readonly', t => t.objectStore('kv').get('publicKey'));
 
-export async function cachePublicKey(url) {
-  const r = await fetch(url);
+export async function cachePublicKey() {
+  if (USE_MOCK || !navigator.onLine) return;
+  const r = await fetch(`${BASE}/public-key`);
   if (!r.ok) throw new Error('Could not download the public key');
-  const pem = await r.text();
-  await tx(['kv'], 'readwrite', t => t.objectStore('kv').put(pem, 'publicKey'));
+  const { publicKey } = await r.json();
+  await tx(['kv'], 'readwrite', t => t.objectStore('kv').put(publicKey, 'publicKey'));
 }
 
-export async function queueScan(credential, scannerId) {
-  const key = await tx(['kv'], 'readonly', t => t.objectStore('kv').get('publicKey'));
-  if (!key) return { ok: false, reason: 'Connect once to download the public key' };
-
-  const scanTime = Math.floor(Date.now() / 1000);
+export async function queueScan(qr, scannerId) {
+  const key = await getKey();
+  if (!key) return { queued: false, reason: 'NO_PUBLIC_KEY' };
+  const scannedAt = Math.floor(Date.now() / 1000);
   let v;
-  try { v = await verifyPass(credential, key, scanTime); }
-  catch { return { ok: false, reason: 'Unreadable pass' }; }
-  if (!v.valid) return { ok: false, reason: v.reason || 'Invalid signature' };
-
-  const { passId, issuedAt } = v.payload;
-  if (!issuedAt || scanTime - issuedAt > TTL) return { ok: false, reason: 'Pass expired' };
-
+  try { v = await verifyOffline(qr, key, scannedAt); }
+  catch { return { queued: false, reason: 'BAD_FORMAT' }; }
+  if (!v.passId) return { queued: false, reason: v.code };
   try {
     // add() fails if the pass is already used, and then nothing is queued
     await tx(['used', 'queue'], 'readwrite', t => {
-      t.objectStore('queue').add({ scanId: crypto.randomUUID(), credential, scannerId, scanTime });
-      return t.objectStore('used').add({ passId, scanTime });
+      t.objectStore('queue').add({ scanId: crypto.randomUUID(), qr, gate: scannerId, direction: 'exit', scannedAt });
+      return t.objectStore('used').add({ passId: v.passId, scannedAt });
     });
   } catch (e) {
-    if (e?.name === 'ConstraintError') return { ok: false, reason: 'Already used', passId };
+    if (e?.name === 'ConstraintError') return { queued: false, reason: 'ALREADY_USED' };
     throw e;
   }
   changed();
   flush();
-  return { ok: true, passId };
+  return { queued: true };
 }
 
 export async function flush() {
-  if (flushing || !navigator.onLine || !cfg.apiUrl) return;
+  if (flushing || USE_MOCK || !navigator.onLine) return;
   flushing = true;
   clearTimeout(timer);
   try {
     for (;;) {
-      const scans = await tx(['queue'], 'readonly', t => t.objectStore('queue').getAll(null, BATCH));
-      if (!scans.length) break;
-      const r = await fetch(`${cfg.apiUrl}/sync`, {
+      const rows = await tx(['queue'], 'readonly', t => t.objectStore('queue').getAll(null, BATCH));
+      if (!rows.length) break;
+      const session = await getSession();
+      if (!session) throw new Error('Not signed in');
+      const r = await fetch(`${BASE}/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await cfg.getToken()}` },
-        body: JSON.stringify({ scans }),
+        headers: { 'Content-Type': 'application/json', Authorization: session.token },
+        body: JSON.stringify({ scans: rows.map(({ scanId, ...scan }) => scan) }),
       });
       if (!r.ok) throw new Error(`Sync failed: ${r.status}`);
-      const { results } = await r.json();
-      if (!results?.length) throw new Error('No scans acknowledged');
-      await tx(['queue'], 'readwrite', t => {
-        results.forEach(x => t.objectStore('queue').delete(x.scanId));
-      });
+      // Assumes a 2xx means Person B processed the whole batch
+      await tx(['queue'], 'readwrite', t => rows.forEach(x => t.objectStore('queue').delete(x.scanId)));
       changed();
     }
     delay = 2000;
@@ -75,11 +71,12 @@ export async function flush() {
   }
 }
 
-export function initSync(options) {
-  cfg = { ...cfg, ...options };
-  window.addEventListener('online', flush);
+function start() {
+  cachePublicKey().catch(console.warn);
   flush();
 }
+window.addEventListener('online', start);
+start();
 
 export function useSyncStatus() {
   const [s, set] = useState({ online: navigator.onLine, pending: 0 });

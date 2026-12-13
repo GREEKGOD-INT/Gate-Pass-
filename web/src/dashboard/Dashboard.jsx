@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import './dashboard.css';
 
-const API = import.meta.env.VITE_API_URL; // unset = mock data
+const API = import.meta.env.VITE_USE_MOCK === 'false' ? import.meta.env.VITE_API_BASE_URL : ''; // empty = mock data
 const now = Math.floor(Date.now() / 1000);
 const MOCK = {
   head: { count: 2, recent: [
@@ -18,7 +18,7 @@ export default function Dashboard({ eventId, groups = [], getToken }) {
   const allowed = groups.some(g => g === 'warden' || g === 'faculty');
 
   async function api(path, options = {}) {
-    const r = await fetch(API + path, { ...options, headers: { Authorization: `Bearer ${await getToken()}` } });
+    const r = await fetch(API + path, { ...options, headers: { Authorization: `${await getToken()}` } });
     if (!r.ok) throw new Error(`Request failed (${r.status})`);
     return r.json();
   }
