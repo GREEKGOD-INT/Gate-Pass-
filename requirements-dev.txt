@@ -1,0 +1,4 @@
+-r backend/requirements.txt
+boto3
+pytest
+moto[dynamodb,kms,ses]>=5
