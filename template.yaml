@@ -1,0 +1,277 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Gate Pass+ backend (Person A - identity, signing, infrastructure)
+
+Parameters:
+  SenderEmail:
+    Type: String
+    Description: SES-verified address the pass emails are sent from (same region as this stack)
+  AppUrl:
+    Type: String
+    Default: ''
+    Description: Amplify URL of the web app (shown in the email, optional)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    Timeout: 15
+    MemorySize: 256
+    CodeUri: backend/
+    Environment:
+      Variables:
+        REQUESTS_TABLE: !Ref RequestsTable
+        PASSES_TABLE: !Ref PassesTable
+        DEVICES_TABLE: !Ref DevicesTable
+        SIGNING_KEY_ID: !Ref SigningKey
+        SENDER_EMAIL: !Ref SenderEmail
+        APP_URL: !Ref AppUrl
+
+Resources:
+  # ---------- Cognito: login + four roles ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: gatepass-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true   # nobody can self-register into a role
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: gatepass-web
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  StudentGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {GroupName: student, UserPoolId: !Ref UserPool, Description: Students}
+  WardenGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {GroupName: warden, UserPoolId: !Ref UserPool, Description: Wardens / organisers}
+  GuardGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {GroupName: guard, UserPoolId: !Ref UserPool, Description: Gate guards}
+  FacultyGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties: {GroupName: faculty, UserPoolId: !Ref UserPool, Description: Faculty}
+
+  # ---------- KMS: signs each pass credential once ----------
+  SigningKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Gate Pass credential signing key
+      KeySpec: ECC_NIST_P256
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowAccountToManage
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+
+  SigningKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/gatepass-signing
+      TargetKeyId: !Ref SigningKey
+
+  # ---------- DynamoDB (on-demand) ----------
+  RequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: requestId, AttributeType: S}
+        - {AttributeName: studentId, AttributeType: S}
+        - {AttributeName: status, AttributeType: S}
+        - {AttributeName: createdAt, AttributeType: N}
+      KeySchema:
+        - {AttributeName: requestId, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: StudentIndex
+          KeySchema:
+            - {AttributeName: studentId, KeyType: HASH}
+            - {AttributeName: createdAt, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+        - IndexName: StatusIndex
+          KeySchema:
+            - {AttributeName: status, KeyType: HASH}
+            - {AttributeName: createdAt, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+
+  PassesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: passId, AttributeType: S}
+        - {AttributeName: studentId, AttributeType: S}
+        - {AttributeName: issuedAt, AttributeType: N}
+      KeySchema:
+        - {AttributeName: passId, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: StudentIndex
+          KeySchema:
+            - {AttributeName: studentId, KeyType: HASH}
+            - {AttributeName: issuedAt, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+
+  DevicesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: studentId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: studentId, KeyType: HASH}
+
+  # Person B / D: ask Person A to add ScansTable and your functions to this file
+  # (or open a PR against template.yaml and request Person A's review).
+
+  # ---------- API Gateway (HTTP API + Cognito JWT authorizer) ----------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowHeaders: [Authorization, Content-Type]
+        AllowMethods: [GET, POST, OPTIONS]
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+                - !Ref UserPoolClient
+
+  # ---------- Lambdas (least-privilege inline policies) ----------
+  CreateRequestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: passes.create_request.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt RequestsTable.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /requests}
+
+  ListRequestsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: passes.list_requests.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub ${RequestsTable.Arn}/index/*
+      Events:
+        Api:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /requests}
+
+  DecisionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: passes.decision.handler
+      Timeout: 20
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt RequestsTable.Arn
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt DevicesTable.Arn
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt PassesTable.Arn
+            - Effect: Allow
+              Action: kms:Sign
+              Resource: !GetAtt SigningKey.Arn
+            - Effect: Allow
+              Action: ses:SendRawEmail
+              Resource: !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*
+      Events:
+        Api:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: '/requests/{id}/decision'}
+
+  RegisterDeviceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: passes.register_device.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt DevicesTable.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /device}
+
+  PublicKeyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: passes.public_key.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: kms:GetPublicKey
+              Resource: !GetAtt SigningKey.Arn
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /public-key
+            Auth: {Authorizer: NONE}   # a public key is safe to publish
+
+  MyPassFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: passes.my_pass.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub ${PassesTable.Arn}/index/*
+      Events:
+        Api:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /passes/mine}
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  SigningKeyId:
+    Value: !Ref SigningKey
