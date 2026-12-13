@@ -1,0 +1,11 @@
+.dash { max-width: 60rem; margin: auto; padding: 1rem; font-family: system-ui, sans-serif;
+  color: #17283a; background: #fff; display: grid; gap: 1.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }
+.dash header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 1rem; border-bottom: 4px solid #17283a; }
+.dash header p { margin: 0 auto 0 0; }
+.dash header strong { font-size: 4rem; font-variant-numeric: tabular-nums; }
+.dash button { padding: .6rem 1rem; background: #17283a; color: #fff; border: 0; border-radius: 4px; }
+.dash ul { list-style: none; padding: 0; }
+.dash li { padding: .6rem 0; border-bottom: 1px solid #d5dde5; }
+.dash .flags li { border-left: 4px solid #b3261e; padding-left: .75rem; }
