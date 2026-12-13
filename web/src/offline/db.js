@@ -1,5 +1,5 @@
 const open = () => new Promise((res, rej) => {
-  const r = indexedDB.open('gatepass', 1);
+  const r = indexedDB.open('gatepass-offline', 1);
   r.onupgradeneeded = () => {
     r.result.createObjectStore('queue', { keyPath: 'scanId' });
     r.result.createObjectStore('used', { keyPath: 'passId' });
