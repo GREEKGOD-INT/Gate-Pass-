@@ -11,6 +11,15 @@ Parameters:
     Default: ''
     Description: Amplify URL of the web app (shown in the email, optional)
 
+  FacultyEmails:
+    Type: String
+    Default: ''
+    Description: Comma-separated SES-verified addresses that receive the attendance export
+  IssuerPublicKey:
+    Type: String
+    Default: ''
+    Description: publicKey from GET /public-key (leave empty on the first deploy)
+
 Globals:
   Function:
     Runtime: python3.12
@@ -266,6 +275,154 @@ Resources:
           Type: HttpApi
           Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /passes/mine}
 
+  # ---------- Check-in, sync and reports ----------
+  StudentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: studentId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: studentId, KeyType: HASH}
+
+  ScanLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: scanId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: scanId, KeyType: HASH}
+      StreamSpecification: {StreamViewType: NEW_AND_OLD_IMAGES}
+
+  DuplicateAttemptsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: attemptId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: attemptId, KeyType: HASH}
+
+  HeadcountTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: eventId, AttributeType: S}
+      KeySchema:
+        - {AttributeName: eventId, KeyType: HASH}
+
+  ExportBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: expire-exports, Status: Enabled, ExpirationInDays: 7}
+
+  CheckinFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/checkin/
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Timeout: 30
+      Environment:
+        Variables:
+          SCAN_LOGS_TABLE: !Ref ScanLogsTable
+          DUPLICATE_ATTEMPTS_TABLE: !Ref DuplicateAttemptsTable
+          PERSON_A_ADAPTER: production
+          ISSUER_PUBLIC_KEY: !Ref IssuerPublicKey
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref PassesTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref ScanLogsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref DuplicateAttemptsTable}
+      Events:
+        Checkin:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /checkin}
+        Sync:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /sync}
+
+  HeadcountStreamFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/reports/
+      Handler: stream.handler
+      Environment:
+        Variables:
+          HEADCOUNT_TABLE: !Ref HeadcountTable
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref HeadcountTable}
+      Events:
+        Scans:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt ScanLogsTable.StreamArn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 100
+
+  ReportsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/reports/
+      Handler: api.handler
+      Environment:
+        Variables:
+          SCANLOGS_TABLE: !Ref ScanLogsTable
+          DUPLICATES_TABLE: !Ref DuplicateAttemptsTable
+          HEADCOUNT_TABLE: !Ref HeadcountTable
+          STUDENTS_TABLE: !Ref StudentsTable
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref ScanLogsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref DuplicateAttemptsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref HeadcountTable}
+        - DynamoDBReadPolicy: {TableName: !Ref StudentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref PassesTable}
+      Events:
+        Headcount:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /headcount}
+        Flags:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /flags}
+
+  ExportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/reports/
+      Handler: export.handler
+      Timeout: 30
+      Environment:
+        Variables:
+          SCANLOGS_TABLE: !Ref ScanLogsTable
+          STUDENTS_TABLE: !Ref StudentsTable
+          EXPORT_BUCKET: !Ref ExportBucket
+          SES_FROM: !Ref SenderEmail
+          FACULTY_EMAILS: !Ref FacultyEmails
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref ScanLogsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref StudentsTable}
+        - DynamoDBReadPolicy: {TableName: !Ref PassesTable}
+        - S3CrudPolicy: {BucketName: !Ref ExportBucket}
+        - Statement:
+            - Effect: Allow
+              Action: ses:SendEmail
+              Resource: !Sub arn:aws:ses:${AWS::Region}:${AWS::AccountId}:identity/*
+      Events:
+        Export:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Method: POST, Path: /export}
+
 Outputs:
   ApiUrl:
     Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
@@ -275,3 +432,13 @@ Outputs:
     Value: !Ref UserPoolClient
   SigningKeyId:
     Value: !Ref SigningKey
+  StudentsTableName:
+    Value: !Ref StudentsTable
+  PassesTableName:
+    Value: !Ref PassesTable
+  ScanLogsTableName:
+    Value: !Ref ScanLogsTable
+  DuplicateAttemptsTableName:
+    Value: !Ref DuplicateAttemptsTable
+  HeadcountTableName:
+    Value: !Ref HeadcountTable
