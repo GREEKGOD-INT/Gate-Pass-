@@ -1,0 +1,99 @@
+# Give this resource fragment to Person A to merge into the shared template.yaml.
+# It is intentionally separate: Person B must not edit the shared SAM template.
+Resources:
+  StudentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Students
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: studentId, AttributeType: S }]
+      KeySchema: [{ AttributeName: studentId, KeyType: HASH }]
+
+  PassRequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: PassRequests
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: requestId, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: createdAt, AttributeType: S }
+      KeySchema: [{ AttributeName: requestId, KeyType: HASH }]
+      GlobalSecondaryIndexes:
+        - IndexName: status-createdAt-index
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: createdAt, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+
+  PassesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Passes
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: passId, AttributeType: S }]
+      KeySchema: [{ AttributeName: passId, KeyType: HASH }]
+
+  ScanLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ScanLogs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: scanId, AttributeType: S }]
+      KeySchema: [{ AttributeName: scanId, KeyType: HASH }]
+      StreamSpecification: { StreamViewType: NEW_AND_OLD_IMAGES }
+
+  DuplicateAttemptsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: DuplicateAttempts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: attemptId, AttributeType: S }]
+      KeySchema: [{ AttributeName: attemptId, KeyType: HASH }]
+
+  RequestsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: nodejs20.x
+      Handler: backend/requests/index.handler
+      CodeUri: .
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          STUDENTS_TABLE: !Ref StudentsTable
+          PASS_REQUESTS_TABLE: !Ref PassRequestsTable
+          PASSES_TABLE: !Ref PassesTable
+          PERSON_A_ADAPTER: production
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref StudentsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref PassRequestsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref PassesTable }
+      Events:
+        CreateRequest: { Type: HttpApi, Properties: { Path: /requests, Method: POST } }
+        ListRequests: { Type: HttpApi, Properties: { Path: /requests, Method: GET } }
+        DecideRequest: { Type: HttpApi, Properties: { Path: /requests/{id}/decision, Method: POST } }
+
+  CheckinFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: nodejs20.x
+      Handler: backend/checkin/index.handler
+      CodeUri: .
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          PASSES_TABLE: !Ref PassesTable
+          SCAN_LOGS_TABLE: !Ref ScanLogsTable
+          DUPLICATE_ATTEMPTS_TABLE: !Ref DuplicateAttemptsTable
+          PERSON_A_ADAPTER: production
+          ISSUER_PUBLIC_KEY: REPLACE_WITH_publicKey_FROM_GET_public-key
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref PassesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref ScanLogsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref DuplicateAttemptsTable }
+      Events:
+        Checkin: { Type: HttpApi, Properties: { Path: /checkin, Method: POST } }
+        Sync: { Type: HttpApi, Properties: { Path: /sync, Method: POST } }
+
