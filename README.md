@@ -58,3 +58,5 @@ curl <ApiUrl>/public-key
 
 ## AI tools used
 Claude (Anthropic) assisted with code and documentation. Libraries: cryptography, segno, boto3, pytest, moto.
+# Gate-Pass-
+A system where one verified entry event becomes the foundation for attendance, using rotating QR codes, a device-bound identity, and location checks.
