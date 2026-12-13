@@ -1,6 +1,6 @@
 """GET /headcount and GET /flags"""
 from collections import defaultdict
-from common import table, query_all, reply, allowed
+from common import table, scan_all, seconds, person, reply, allowed
 
 WINDOW, LIMIT = 60, 3  # 3+ different passes from one attendee device within 60 s
 
@@ -28,7 +28,7 @@ def flags_for(scans, dupes):
     for pass_id, times in repeats.items():
         add("Duplicate attempt", f"Pass {pass_id} was tried again {len(times)} time(s)", max(times))
     for pass_id, rows in passes.items():
-        scanners = sorted({r["scannerId"] for r in rows})
+        scanners = sorted({r["scannerId"] for r in rows} - {"unknown"})
         if len(scanners) > 1:
             add("Two scanners", f"Pass {pass_id} scanned at {', '.join(scanners)}",
                 max(r["scanTime"] for r in rows))
@@ -37,16 +37,20 @@ def flags_for(scans, dupes):
 def handler(event, _):
     if not allowed(event):
         return reply(403, {"error": "Not allowed"})
-    event_id = (event.get("queryStringParameters") or {}).get("eventId")
-    if not event_id:
-        return reply(400, {"error": "eventId is required"})
-    scans = query_all("SCANLOGS_TABLE", event_id)
+    people = {}
+    scans = []
+    for row in scan_all("SCANLOGS_TABLE"):
+        who = people.get(row["passId"]) or people.setdefault(row["passId"], person(row["passId"]))
+        ok = row.get("result") == "ok"
+        scans.append({**row, "name": who["name"], "scanTime": seconds(row["scannedAt"]),
+                      "deviceId": who["deviceId"] if ok else None})
     path = event.get("rawPath") or event.get("path", "")
     if path.endswith("/flags"):
-        return reply(200, {"flags": flags_for(scans, query_all("DUPLICATES_TABLE", event_id))})
+        dupes = [{**d, "scanTime": seconds(d["attemptedAt"])} for d in scan_all("DUPLICATES_TABLE")]
+        return reply(200, {"flags": flags_for(scans, dupes)})
 
-    head = table("HEADCOUNT_TABLE").get_item(Key={"eventId": event_id}).get("Item", {})
-    recent = sorted(scans, key=lambda s: s["scanTime"], reverse=True)[:10]
+    head = table("HEADCOUNT_TABLE").get_item(Key={"eventId": "all"}).get("Item", {})
+    recent = sorted((s for s in scans if s.get("result") == "ok"),
+                    key=lambda s: s["scanTime"], reverse=True)[:10]
     return reply(200, {"count": len(head.get("passIds", [])), "recent": [
-        {"scanId": s["scanId"], "name": s.get("name", s["passId"]),
-         "scannerId": s["scannerId"], "scanTime": int(s["scanTime"])} for s in recent]})
+        {k: s[k] for k in ("scanId", "name", "scannerId", "scanTime")} for s in recent]})

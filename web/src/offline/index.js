@@ -29,7 +29,7 @@ export async function queueScan(qr, scannerId) {
   try {
     // add() fails if the pass is already used, and then nothing is queued
     await tx(['used', 'queue'], 'readwrite', t => {
-      t.objectStore('queue').add({ scanId: crypto.randomUUID(), qr, gate: scannerId, direction: 'exit', scannedAt });
+      t.objectStore('queue').add({ scanId: crypto.randomUUID(), qr, passId: v.passId, scannerId, scannedAt: new Date(scannedAt * 1000).toISOString() });
       return t.objectStore('used').add({ passId: v.passId, scannedAt });
     });
   } catch (e) {
@@ -54,7 +54,7 @@ export async function flush() {
       const r = await fetch(`${BASE}/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: session.token },
-        body: JSON.stringify({ scans: rows.map(({ scanId, ...scan }) => scan) }),
+        body: JSON.stringify({ scans: rows }),
       });
       if (!r.ok) throw new Error(`Sync failed: ${r.status}`);
       // Assumes a 2xx means Person B processed the whole batch
